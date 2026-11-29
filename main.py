@@ -1,16 +1,26 @@
 import argparse
+import json
 import re
 import os
+import shutil
 import sys
 import threading
 import time
 from dataclasses import dataclass
 import xml.etree.ElementTree as Et
+from datetime import datetime, timezone, timedelta
 from math import floor
+from pathlib import Path
 
 import requests
+from urllib.request import Request, urlopen
 import yaml
 import zipfile
+
+from filelock import FileLock, Timeout
+
+__version__ = "1.0.0"
+__author__ = "Julian Weinelt"
 
 
 BLACK = "\033[30m"
@@ -174,6 +184,60 @@ class Console:
         sys.stdout.flush()
 
 
+    def download_file(self, url: str, destination: str, chunk_size: int = 1024 * 64):
+        destination = Path(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+
+        temporary_file = destination.with_suffix(destination.suffix + ".part")
+
+        try:
+            request = Request(
+                url,
+                headers={
+                    "User-Agent": "JWeinelt/PluginManager/v1.0.0"
+                }
+            )
+
+            with urlopen(request, timeout=30) as response:
+                total_size = int(response.headers.get("Content-Length", 0))
+
+                progress = self.add_progressbar(
+                    destination.name,
+                    max_val=total_size if total_size > 0 else 1
+                )
+
+                downloaded = 0
+
+                with open(temporary_file, "wb") as file:
+                    while True:
+                        chunk = response.read(chunk_size)
+
+                        if not chunk:
+                            break
+
+                        file.write(chunk)
+                        downloaded += len(chunk)
+
+                        if total_size > 0:
+                            progress.update(downloaded)
+
+                if total_size == 0:
+                    progress.update(1)
+
+                os.replace(temporary_file, destination)
+
+                self.log(f"<green>Download finished: {destination.name}</green>")
+
+                return destination
+
+        except Exception:
+            if temporary_file.exists():
+                temporary_file.unlink()
+
+            raise
+
+
+
 @dataclass(frozen=True)
 class Plugin:
     name: str
@@ -186,25 +250,81 @@ class RawPlugin:
         self.plugin_id = plugin_id
         self.name = name
         self.latest_version = None
+        self.latest_version_id = None
         self.download_url = None
         self.download_size = 0
 
 class PluginManager:
-    discovered_plugins = {}
-    raw_plugins = []
+    discovered_plugins: dict[str, list[Plugin]] = {}
+    raw_plugins: list[RawPlugin] = []
 
-    def __init__(self, working_dir: str):
+    def __init__(self, working_dir: str, skip_cache: bool = False):
+        self._skip_cache = skip_cache
+
+        self.console = Console()
+
         os.chdir(working_dir)
         self.working_dir = working_dir
         self.downloads_folder = os.path.join(working_dir, "downloads")
+        self.custom_folder = os.path.join(working_dir, "custom")
+        self.cache_folder = os.path.join(working_dir, ".cache")
 
-        print(f"Using working directory: {working_dir}")
+        self.console.log(f"Using working directory: {working_dir}")
         self.generate_base_folders()
 
+
     def start(self):
-        print("Discovering plugin JARs...")
+        self.console.log("Discovering plugin JARs...")
         self.discover_plugins()
-        print(f"Found {len(self.discovered_plugins)} plugins.")
+        self.console.log(f"Found <green>{len(self.discovered_plugins)}</green> plugins.")
+        self.console.log(f"Indexing local plugin registry...")
+        self.get_raw_plugin_data()
+        self.console.log(f"Found <blue>{len(self.raw_plugins)}</blue> indices.")
+
+        self.console.log(f"Downloading latest version information...")
+        self.update_version_indices()
+
+        self.console.log(f"Starting download of plugin files...")
+        for plugin in self.raw_plugins:
+            self.load_plugin_versions(plugin.plugin_id)
+
+        result = self.update_plugins()
+        copied = result[0]
+        skipped = result[1]
+        errored = result[2]
+        self.console.log(f"<blue>Plugins updated:</blue> <green>{copied}</green>")
+        self.console.log(f"<blue>Plugins skipped:</blue> <yellow>{skipped}</yellow>")
+        self.console.log(f"<blue>Errors:</blue> <red>{errored}</red>")
+
+        self.console.log("Goodbye!")
+
+
+    def update_version_indices(self):
+        index_path = self._relative("meta.index")
+        use_cache = False
+        if os.path.exists(index_path):
+            with open(index_path, 'r') as f:
+                last_wrote = int(f.read())
+                wrote_time = datetime.fromtimestamp(last_wrote, tz=timezone.utc)
+                now = datetime.now(timezone.utc)
+                if not now - wrote_time > timedelta(days=1) and not self._skip_cache:
+                    self.console.log("<yellow>Using version cache. Use --skip-cache to disable.</yellow>")
+                    use_cache = True
+
+
+        update_bar = self.console.add_progressbar("Downloading meta...", len(self.raw_plugins))
+        for raw in self.raw_plugins:
+            plugin_id = raw.plugin_id
+            self.get_latest_version_file(plugin_id, raw, use_cache=use_cache)
+            update_bar.increment(1)
+
+
+        with open(index_path, 'w') as f:
+            now = datetime.now(timezone.utc)
+            f.write(str(int(now.timestamp())))
+
+    def _relative(self, *names):
+        return os.path.join(self.working_dir, *names)
 
     @staticmethod
     def modrinth_headers() -> dict[str, str]:
@@ -215,14 +335,12 @@ class PluginManager:
     def discover_plugins(self, directory: str | None = None):
         for root, dirs, files in os.walk(directory or self.working_dir):
             for file in files:
-                if file.endswith(".jar"):
+                if file.endswith(".jar") and root.endswith("plugins"):
                     plugin = self.get_plugin_data(os.path.join(root, file))
                     if plugin is None: continue
                     jars = self.discovered_plugins.get(plugin.name, [])
                     jars.append(plugin)
                     self.discovered_plugins[plugin.name] = jars
-            for d in dirs:
-                self.discover_plugins(d)
 
 
 
@@ -242,21 +360,21 @@ class PluginManager:
 
 
     def get_raw_plugin_data(self):
-        tree = Et.parse("plugins.xml")
+        tree = Et.parse(os.path.join(self.working_dir, "plugins.xml"))
         root = tree.getroot()
-        plugins = root.find("plugins")
-        if plugins is None: return
-        for plugin in plugins.findall("plugin"):
+        for plugin in root.findall("plugin"):
             attribs = plugin.attrib
-            plugin_id = attribs.get("id")
-            name = plugin.text
+            name = attribs.get("name")
+            plugin_id = plugin.text
             if plugin_id is None: continue
             if name is None: continue
             self.raw_plugins.append(RawPlugin(plugin_id=plugin_id, name=name))
 
 
     def record_plugin_version(self, plugin_id: str, version_id: str, version_name: str, file_url: str):
+        self.console.log(f"Creating record for {plugin_id}")
         file = os.path.join(self.downloads_folder, plugin_id, "versions.xml")
+        os.makedirs(os.path.join(self.downloads_folder, plugin_id), exist_ok=True)
         if os.path.exists(file):
             tree = Et.parse(file)
             root = tree.getroot()
@@ -279,46 +397,136 @@ class PluginManager:
             xml_declaration=True,
         )
 
-    def get_latest_version_file(self, plugin_id: str):
-        url = f'https://api.modrinth.com/v2/project{plugin_id}/version'
-        params = {
-            "loaders": ["paper"],
-            "include_changelog": False
-        }
-        response = requests.get(url, headers=self.modrinth_headers(), params=params)
-        if response.status_code == 200:
-            data = response.json()
-            version_id = data.get("id")
-            version_number = data.get("version_number")
-            latest_file = data.get("files")[0]
-            latest_file_url = latest_file.get("url")
-            self.record_plugin_version(plugin_id, version_id, version_number, latest_file_url)
+    def get_latest_version_file(self, plugin_id: str, raw_plugin: RawPlugin, use_cache: bool = False):
+        data = None
+        cache_file = os.path.join(self.cache_folder, plugin_id + ".json")
+        if use_cache:
+            with open(cache_file, "r") as f:
+                data = json.load(f)
+        else:
+            url = f'https://api.modrinth.com/v2/project/{plugin_id}/version?loaders=["paper"]&include_changelog=false'
+
+            response = requests.get(url, headers=self.modrinth_headers())
+            if response.status_code == 200:
+                data = response.json()[0]
+                with open(cache_file, "w") as f:
+                    json.dump(data, f)
+            else:
+                self.console.log(f"<red>Failed to get information. Code: {response.status_code}</red>")
+
+        if data is None: return
+
+        version_id = data.get("id")
+        version_number = data.get("version_number")
+        latest_file = data.get("files")[0]
+        latest_file_url = latest_file.get("url")
+        raw_plugin.download_url = latest_file_url
+        raw_plugin.latest_version = version_number
+        raw_plugin.latest_version_id = version_id
+        self.record_plugin_version(plugin_id, version_id, version_number, latest_file_url)
 
 
 
     def download_version(self, plugin_id: str, version_id: str, file_url: str):
+        self.console.log(f"Starting download of {version_id}@{plugin_id}")
         destination_file = os.path.join(self.downloads_folder, plugin_id, f"{version_id}.jar")
         if os.path.exists(destination_file):
             print(f"File {version_id} for plugin {plugin_id} already exists.")
             return
 
+        self.console.download_file(file_url, destination_file)
 
 
+
+    def load_plugin_versions(self, plugin_id: str):
+        file = os.path.join(self.downloads_folder, plugin_id, "versions.xml")
+        if not os.path.exists(file): return
+        tree = Et.parse(file)
+        rt = tree.getroot()
+
+        version = rt[0]
+
+        version_id = version.tag
+        url = version.attrib.get("url", None)
+        if url is None:
+            self.console.log(f"<yellow>Version {version_id} for plugin {plugin_id} not found.</yellow>")
+            return
+        name = version.text
+        self.console.log(f"Loading version {version_id} for plugin {plugin_id}: {name}")
+        self.download_version(plugin_id, version_id, url)
 
     def generate_base_folders(self):
         os.makedirs(self.downloads_folder, exist_ok=True)
+        os.makedirs(self.custom_folder, exist_ok=True)
+        os.makedirs(self.cache_folder, exist_ok=True)
 
+    def get_raw_plugin_by_name(self, plugin_name: str) -> RawPlugin | None:
+        for raw in self.raw_plugins:
+            if raw.name == plugin_name: return raw
+        return None
+
+    def update_plugins(self):
+        self.console.log("<green>Starting plugin update process...</green>")
+        copied = 0
+        skipped = 0
+        error = 0
+        progress = self.console.add_progressbar("Updating plugins...", len(self.discovered_plugins))
+        for plugin_name in self.discovered_plugins:
+            for plugin in self.discovered_plugins[plugin_name]:
+                raw_plugin = self.get_raw_plugin_by_name(plugin.name)
+                if raw_plugin is None:
+                    self.console.log(f"<yellow>No raw data has been found for {plugin.name}</yellow>")
+                    break
+                updated_file = os.path.join(self.downloads_folder, raw_plugin.plugin_id, raw_plugin.latest_version_id + ".jar")
+                try:
+                    if plugin.version == raw_plugin.latest_version:
+                        skipped += 1
+                    else:
+                        shutil.copy(updated_file, plugin.file_path)
+                        copied += 1
+                        self.console.log(f"Copied {updated_file} to {plugin.file_path}")
+                        self.console.log(f"Old version: {plugin.version}//New: {raw_plugin.latest_version}")
+                except Exception:
+                    error += 1
+                finally:
+                    progress.increment(1)
+
+        return copied, skipped, error
+
+
+def _print_license():
+    print("""
+        PluginManager - A utility to update all your Minecraft servers.
+        Copyright (C) 2026  Julian Weinelt
+    
+        This program is free software: you can redistribute it and/or modify
+        it under the terms of the GNU General Public License as published by
+        the Free Software Foundation, either version 3 of the License, or
+        any later version.
+    
+        This program is distributed in the hope that it will be useful,
+        but WITHOUT ANY WARRANTY; without even the implied warranty of
+        MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+        GNU General Public License for more details.
+    """)
 
 def main():
+    _print_license()
     parser = argparse.ArgumentParser()
     parser.add_argument("-d", "--dir", help="Working directory path", default=".")
+    parser.add_argument("--skip-cache", action="store_true", help="Skip local file cache", default=False)
     args = parser.parse_args()
 
     working_dir = os.path.abspath(args.dir)
-    manager = PluginManager(working_dir)
+    manager = PluginManager(working_dir, args.skip_cache)
     manager.start()
 
 
 
 if __name__ == '__main__':
-    main()
+    lock = FileLock("app.lock")
+    try:
+        with lock.acquire(timeout=0):
+            main()
+    except Timeout:
+        print(print_formatted("<red>Script is already running.</red>"))
