@@ -258,12 +258,13 @@ class PluginManager:
     discovered_plugins: dict[str, list[Plugin]] = {}
     raw_plugins: list[RawPlugin] = []
 
-    def __init__(self, working_dir: str, skip_cache: bool = False):
+    def __init__(self, working_dir: str, discover_dir: str, skip_cache: bool = False):
         self._skip_cache = skip_cache
 
         self.console = Console()
 
         os.chdir(working_dir)
+        self.discover_dir = discover_dir
         self.working_dir = working_dir
         self.downloads_folder = os.path.join(working_dir, "downloads")
         self.custom_folder = os.path.join(working_dir, "custom")
@@ -333,7 +334,7 @@ class PluginManager:
         }
 
     def discover_plugins(self, directory: str | None = None):
-        for root, dirs, files in os.walk(directory or self.working_dir):
+        for root, dirs, files in os.walk(directory or self.discover_dir):
             for file in files:
                 if file.endswith(".jar") and root.endswith("plugins"):
                     plugin = self.get_plugin_data(os.path.join(root, file))
@@ -514,11 +515,13 @@ def main():
     _print_license()
     parser = argparse.ArgumentParser()
     parser.add_argument("-d", "--dir", help="Working directory path", default=".")
+    parser.add_argument("-pl", "--plugins", help="Working directory path", default=".")
     parser.add_argument("--skip-cache", action="store_true", help="Skip local file cache", default=False)
     args = parser.parse_args()
 
     working_dir = os.path.abspath(args.dir)
-    manager = PluginManager(working_dir, args.skip_cache)
+    discover_dir = os.path.abspath(args.plugins)
+    manager = PluginManager(working_dir, discover_dir, args.skip_cache)
     manager.start()
 
 
