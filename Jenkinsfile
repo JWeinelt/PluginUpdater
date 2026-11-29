@@ -22,13 +22,12 @@ pipeline {
 
                     steps {
                         bat '''
-                            python --version
-                            python -m pip install --upgrade pip
-                            python -m pip install pyinstaller
+                            uv --version
+                            uv sync --frozen
                         '''
 
                         bat '''
-                            python -m PyInstaller ^
+                            uv run pyinstaller ^
                                 --onefile ^
                                 --clean ^
                                 --name %APP_NAME% ^
@@ -47,13 +46,12 @@ pipeline {
 
                     steps {
                         sh '''
-                            python3 --version
-                            python3 -m pip install --upgrade pip
-                            python3 -m pip install pyinstaller
+                            uv --version
+                            uv sync --frozen
                         '''
 
                         sh '''
-                            python3 -m PyInstaller \
+                            uv run pyinstaller \
                                 --onefile \
                                 --clean \
                                 --name "$APP_NAME" \
@@ -82,7 +80,7 @@ pipeline {
         }
 
         always {
-            echo 'Build successful.'
+            echo 'Build finished.'
         }
     }
 }
